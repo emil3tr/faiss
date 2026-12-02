@@ -64,7 +64,7 @@ void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
         }
     }
 
-    for (int i = 0; i < n; i++) {
+    for (int i = n - 1; i >= 0; i--) {
         ret_arr[i] = pq.top().second;
         pq.pop();
     }
@@ -115,6 +115,7 @@ void HNSW::peps_set_enabled(bool enabled) {
 void HNSW::peps_set_bstats(bool enable, int n) {
     if (enable && n > 0) {
         b_dis_ep.resize(n);
+        b_entry_layer.resize(n);
         b_discomp_layer.resize(n * peps_nlvls);
         b_nhops_layer.resize(n * peps_nlvls);
         b_dis_layer.resize(n * peps_nlvls);
@@ -159,45 +160,52 @@ float HNSW::peps_get(
         DistanceComputer& qdis,
         int32_t& ep,
         int& elvl) const {
-    int32_t candidate_ep = entry_point;
-    int candidate_level = max_level;
-    float candidate_dis = qdis(candidate_ep);
+    int32_t candidate_ep = -1;
+    int candidate_level = max_level + 2;
+    float candidate_dis = 0;
 
-    if (!peps_enabled) {
-        ep = candidate_ep;
-        elvl = candidate_level;
-        return candidate_dis;
+    if (!peps_enabled || peps_ptc <= 0) {
+        ep = entry_point;
+        elvl = max_level;
+        return qdis(entry_point);
     }
 
-    int* max_indices = new int[peps_ptc]();
-    get_vec_max_abs_ind(q, peps_d, max_indices, peps_ptc);
+    std::vector<int32_t> peps_max_indices(peps_ptc);
+    get_vec_max_abs_ind(q, peps_d, peps_max_indices.data(), peps_ptc);
 
     int32_t cur_i{0};
     float cur_dis{0.0};
     int start{0}, end{0};
     int cur_lvl{0};
+    int cur_epid{0};
 
     for (int i = 0; i < peps_ptc; i++) {
-        cur_i = max_indices[i];
+        cur_i = peps_max_indices[i];
         peps_fill_epsearch_bounds(start, end, cur_i, q[cur_i]);
         for (int j = start; j < end; j++) {
             cur_lvl = j - start;
-            if (peps_ep_ids[j] == -1 || cur_lvl > candidate_level)
+            cur_epid = peps_ep_ids[j];
+            if (cur_epid == -1 || cur_lvl >= candidate_level || peps_lvl_bounds[j] <= 0.0)
                 continue;
-            cur_dis = qdis(peps_ep_ids[j]);
-            if (cur_dis < peps_lvl_bounds[j - start] &&
-                (j - start < candidate_level || cur_dis < candidate_dis)) {
+            cur_dis = qdis(cur_epid);
+            if (cur_dis < peps_lvl_bounds[cur_lvl]) {
                 candidate_dis = cur_dis;
-                candidate_ep = peps_ep_ids[j];
-                candidate_level = j - start;
+                candidate_ep = cur_epid;
+                candidate_level = cur_lvl;
             }
         }
     }
 
-    delete[] max_indices;
-    ep = candidate_ep;
-    elvl = candidate_level;
-    return candidate_dis;
+    if (candidate_ep == -1) {
+        ep = entry_point;
+        elvl = max_level;
+        return qdis(entry_point);
+    } else {
+        ep = candidate_ep;
+        elvl = candidate_level;
+        return candidate_dis;
+    }
+
 }
 
 } // namespace faiss
@@ -1980,6 +1988,7 @@ HNSWStats search_impl(
     // [peps]
     if (bstats_enabled) {
         hnsw.b_dis_ep[qid] = d_nearest;
+        hnsw.b_entry_layer[qid] = entry_level + 1;
         for (int i = entry_level + 1; i < hnsw.peps_nlvls; i++) {
             hnsw.b_discomp_layer[qid*hnsw.peps_nlvls + i] = -1;
             hnsw.b_nhops_layer[qid*hnsw.peps_nlvls + i] = -1;

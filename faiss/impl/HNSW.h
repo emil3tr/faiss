@@ -87,6 +87,7 @@ struct HNSW {
     mutable std::vector<int> b_discomp_layer;
     mutable std::vector<int> b_nhops_layer;
     mutable std::vector<float> b_dis_layer;
+    mutable std::vector<int> b_entry_layer;
 
     bool astats_enabled = false; // collect advanced stats
     void peps_set_astats(bool enable, int n = -1);
