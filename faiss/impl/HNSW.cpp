@@ -24,6 +24,10 @@
 #include <faiss/impl/hnsw/MinimaxHeap.h>
 
 // [peps]
+#include <limits>
+#include <bit>
+
+// [peps]
 namespace {
 
 /**
@@ -185,7 +189,8 @@ float HNSW::peps_get(
         for (int j = start; j < end; j++) {
             cur_lvl = j - start;
             cur_epid = peps_ep_ids[j];
-            if (cur_epid == -1 || cur_lvl >= candidate_level || peps_lvl_bounds[j] <= 0.0)
+            if (cur_epid == -1 || cur_lvl >= candidate_level ||
+                peps_lvl_bounds[j] <= 0.0)
                 continue;
             cur_dis = qdis(cur_epid);
             if (cur_dis < peps_lvl_bounds[cur_lvl]) {
@@ -205,7 +210,161 @@ float HNSW::peps_get(
         elvl = candidate_level;
         return candidate_dis;
     }
+}
 
+void EntryPointSelector::add_points(
+        const float* x,
+        int d,
+        int n,
+        int lvls,
+        int32_t id0) {
+            // cannot modifiy store now
+            store_fixed = true;
+
+            // set fixed variables
+            index_d = d;
+            index_lvls = lvls;
+            this->id0 = id0;
+
+            // check if important indices all set and sort them
+            FAISS_THROW_IF_MSG(imp_indices.size() != store_imp_indices * 64 "must add all important indices (store_imp_indices * 64)")
+            std::sort(imp_indices.begin(), imp_indices.end());
+
+            // init bits
+            bits = std::vector<int64_t>(n * store_imp_indices);
+
+    float* distances = new float[2 * peps_d];
+
+    for (int i = 0; i < n; i++) {
+        fill_peps_distances_squared(x + d * i, distances, d);
+        for (int j = 0; j < 2 * peps_d; j++) {
+            float cur_dis = distances[j];
+            int32_t cur_id = id0 + i;
+            int cur_lvl = levels[cur_id];
+            for (int k = peps_nlvls * j; k < peps_nlvls * j + cur_lvl; k++) {
+                if (peps_ep_ids[k] == -1 || cur_dis < peps_ep_dis[k]) {
+                    peps_ep_dis[k] = cur_dis;
+                    peps_ep_ids[k] = cur_id;
+                }
+            }
+        }
+    }
+
+    delete[] distances;           
+
+        }
+
+float EntryPointSelector::get(
+        const float* q,
+        DistanceComputer& qdis,
+        int32_t& ep,
+        int& elvl) const {
+    return 0.0f;
+}
+
+EntryPointSelector::EntryPointSelector(
+        int store_lvl,
+        int store_ppi,
+        int store_imp_indices,
+        bool store_peps_indices,
+        HNSW* index,
+        int d)
+        : store_lvl{store_lvl},
+          store_ppi{store_ppi},
+          param_lvl_bounds(store_lvl + 1, 0.0),
+          store_imp_indices{store_imp_indices},
+          param_ppi{store_ppi},
+          param_ids{1},
+          index{index},
+          index_d{d},
+          store_peps_indices{store_peps_indices}
+           {
+    fip init_pair = std::make_pair(std::numeric_limits<float>::max(), -1);
+    pos = std::vector<fip>(store_lvl * index_d * store_ppi, init_pair);
+    neg = std::vector<fip>(store_lvl * index_d * store_ppi, init_pair);
+    neg_val = std::vector<float>(store_lvl * index_d * store_ppi, 0.0);
+    pos_val = std::vector<float>(store_lvl * index_d * store_ppi, 0.0);
+}
+
+inline float EntryPointSelector::dis_idis(float* a, fip pair_ptr, int i) {
+    std::ptrdiff_t ptrd{};
+    if(a[i] >= 0) {
+        ptrd = pair_ptr - pos.data();
+        return std::abs(a[i] - pos_val[ptrd]);
+    } else {
+        ptrd = pair_ptr - neg.data();
+        return std::abs(a[i] - neg_val[ptrd]);
+    }
+}
+
+inline float EntryPointSelector::dis_impdis(int64_t* a, int32_t id_b) {
+    int res = 0;
+    int start = (id_b - id0) * store_imp_indices;
+    for(int i = 0; i < store_imp_indices; i++) {
+        res += std::popcount(a[i] & bits[start + i]);
+    }
+    return std::static_cast<float>(64*store_imp_indices - res);
+}
+
+inline void EntryPointSelector::fill_imp_ind_bits(
+        float* v,
+        int64_t* bits_to_fill) {
+    int64_t ONE{1L};
+    for(int i = 0; i < store_imp_indices; i++) {
+        int64_t b{0L};
+        for(int j = 0; j < 64; j++) {
+            int ind = imp_indices[i*64 + j];
+            if(v[ind] >= 0.0) {
+                b |= (ONE << j);
+            }
+        }
+        bits_to_fill[i] = b;
+    }
+}
+
+inline fip EntryPointSelector::get_pair(int lvl, int i, float vi, int j) const {
+    if (vi >= 0) {
+        return pos[lvl * (index_d * store_ppi) + i * store_ppi + j];
+    } else {
+        return neg[lvl * (index_d * store_ppi) + i * store_ppi + j];
+    }
+}
+
+void EntryPointSelector::fill_pair_bounds(
+        int lvl,
+        int i,
+        float vi,
+        fip* start,
+        fip* end) const {
+    start = (vi >= 0.0) ? pos.data() : neg.data();
+    start += lvl * (index_d * store_ppi) + i * store_ppi;
+    end = start + store_ppi;
+}
+
+void EntryPointSelector::set_params(int ppi, int ids, int method) {
+    FAISS_THROW_IF_MSG(ppi > store_ppi, "set too many ppi, does not store that many");
+    FAISS_THROW_IF_MSG(ids > index_d, "set more ids than index has dimensions")
+    FAISS_THROW_IF_MSG(method < 0 || method > 3, "method out of bounds");
+
+    param_ppi = ppi;
+    param_ids = ids;
+    param_method = method;
+}
+
+void EntryPointSelector::set_lvl_bound(int lvl, float bound) {
+    FAISS_THROW_IF_MSG(lvl < 0 || lvl > store_lvl, "lvl out of bounds");
+    param_lvl_bounds[lvl] = bound;
+}
+
+void EntryPointSelector::zero_lvl_bounds() {
+    for( float& b : param_lvl_bounds) {
+        b = 0.0;
+    }
+}
+
+void EntryPointSelector::add_important_index(int i) {
+    FAISS_THROW_IF_MSG(store_fixed, "already added, cannot modify store params");
+    imp_indices.push_back(i);
 }
 
 } // namespace faiss
@@ -1990,32 +2149,34 @@ HNSWStats search_impl(
         hnsw.b_dis_ep[qid] = d_nearest;
         hnsw.b_entry_layer[qid] = entry_level + 1;
         for (int i = entry_level + 1; i < hnsw.peps_nlvls; i++) {
-            hnsw.b_discomp_layer[qid*hnsw.peps_nlvls + i] = -1;
-            hnsw.b_nhops_layer[qid*hnsw.peps_nlvls + i] = -1;
-            hnsw.b_dis_layer[qid*hnsw.peps_nlvls + i] = -1;
+            hnsw.b_discomp_layer[qid * hnsw.peps_nlvls + i] = -1;
+            hnsw.b_nhops_layer[qid * hnsw.peps_nlvls + i] = -1;
+            hnsw.b_dis_layer[qid * hnsw.peps_nlvls + i] = -1;
         }
     }
 
     for (int level = entry_level; level >= 1; level--) {
         // [peps]
         if (bstats_enabled) {
-            hnsw.b_dis_layer[qid*hnsw.peps_nlvls + level] = d_nearest;
+            hnsw.b_dis_layer[qid * hnsw.peps_nlvls + level] = d_nearest;
         }
         HNSWStats local_stats = greedy_update_nearest_impl<C>(
                 hnsw, qdis, level, nearest, d_nearest);
         stats.combine(local_stats);
         // [peps]
         if (bstats_enabled) {
-            hnsw.b_discomp_layer[qid*hnsw.peps_nlvls + level] = local_stats.ndis;
-            hnsw.b_nhops_layer[qid*hnsw.peps_nlvls + level] = local_stats.nhops;
+            hnsw.b_discomp_layer[qid * hnsw.peps_nlvls + level] =
+                    local_stats.ndis;
+            hnsw.b_nhops_layer[qid * hnsw.peps_nlvls + level] =
+                    local_stats.nhops;
         }
     }
 
     // [peps]
     if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid*hnsw.peps_nlvls] = stats.ndis;
-        hnsw.b_nhops_layer[qid*hnsw.peps_nlvls] = stats.nhops;
-        hnsw.b_dis_layer[qid*hnsw.peps_nlvls] = d_nearest;
+        hnsw.b_discomp_layer[qid * hnsw.peps_nlvls] = stats.ndis;
+        hnsw.b_nhops_layer[qid * hnsw.peps_nlvls] = stats.nhops;
+        hnsw.b_dis_layer[qid * hnsw.peps_nlvls] = d_nearest;
     }
 
     int ef = std::max(cur_efSearch, k);
@@ -2098,8 +2259,10 @@ HNSWStats search_impl(
 
     // [peps]
     if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid*hnsw.peps_nlvls] = stats.ndis - hnsw.b_discomp_layer[qid*hnsw.peps_nlvls];
-        hnsw.b_nhops_layer[qid*hnsw.peps_nlvls] = stats.nhops - hnsw.b_nhops_layer[qid*hnsw.peps_nlvls];
+        hnsw.b_discomp_layer[qid * hnsw.peps_nlvls] =
+                stats.ndis - hnsw.b_discomp_layer[qid * hnsw.peps_nlvls];
+        hnsw.b_nhops_layer[qid * hnsw.peps_nlvls] =
+                stats.nhops - hnsw.b_nhops_layer[qid * hnsw.peps_nlvls];
     }
     if (astats_enabled) {
         std::chrono::duration<double, std::milli> dur =

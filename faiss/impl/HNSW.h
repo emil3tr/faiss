@@ -65,6 +65,134 @@ struct SearchParametersHNSW : SearchParameters {
     ~SearchParametersHNSW() {}
 };
 
+// [peps]
+struct EntryPointSelector {
+public:
+        using fip = std::pair<float, int32_t>
+private:
+        // 0-indexed, we store eps from level 0 up to including this level
+        int store_lvl;
+        // amount of points to store for each peps index
+        int store_ppi;
+        // do we want to store the bit quantized imp_indices?
+        // if <= 0 not, if > 0 will store store_imp_indices * 64 bits;
+        int store_imp_indices;
+        // do we want to store the peps index value for each peps entry point?
+        bool store_peps_indices; 
+        // stores the importand indices
+        // we assume the user adds multiple of 64 number of indices here
+        std::vector<int> imp_indices{};
+        // if set, storage is fixed and no store_ variables shall be modified
+        bool store_fixed{false};
+
+        
+        /**
+         * Stores the bounds for each lvl. If the bound is <= 0.0 we do not use that level.
+         */
+        std::vector<float> param_lvl_bounds;
+        // amount of points to check per index
+        int param_ppi;
+        // amount of largest indices to check
+        int param_ids;
+        /** 
+         *  0 = use normal entry point, no peps
+         *  1 = do peps and compare with full distance
+         *  2 = do peps and compare with peps_index_distance
+         *  3 = do peps and compare with bit quantized imp_indices
+         */
+        int param_method{0};
+
+        // hnsw index pointer
+        HNSW* index;
+        // dimension of index
+        int index_d;
+        // number of levels on index
+        int index_lvls{-1};
+
+        /**
+         * Flattened vectors to store the entry point distances and indices. pos stores for positive
+         * peps unit vectors, neg for negative ones.
+         * size = store_lvl * index_d * store_ppi
+         * 
+         */
+        std::vector<fip> pos;
+        std::vector<fip> neg;
+       
+        /**
+         * stores the values of the ep vector at the peps index for each value in pos and neg
+         * is indexed the same way as pos and neg
+         */
+        std::vector<float> pos_val;
+        std::vector<float> neg_val;
+
+        /**
+         * stores the quantized bits for each added point
+         * id0 is the first id that was added.
+         * for vector with an id I, we get its bits in the int64s
+         * starting at (I - id0) * store_imp_indices
+         */
+        std::vector<int64_t> bits{};
+        int id0{-1};
+        
+        inline float dis_idis(float* a, fip pair_ptr, int i);
+        inline float dis_impdis(int64_t* a, int32_t id_b);
+        inline void fill_imp_ind_bits(float* v, int64_t* bits_to_fill);
+public:
+        /**
+         * Returns pair in lvl lvl, peps index i, value at index vi and the jth one of them.
+         */
+        inline fip get_pair(int lvl, int i, float vi, int j) const;
+
+        /**
+         * Fills the bounds such that [start, end) loops through all the param_ppi pairs.
+         */
+        void fill_pair_bounds(int lvl, int i, float vi, fip* start, fip* end) const;
+
+        /**
+         * Sets the parameters for the index.
+         * ppi = points per index to check
+         * ids = number of largest ids to check
+         * method:
+         *  0 = use normal entry point, no peps
+         *  1 = do peps and compare with full distance
+         *  2 = do peps and compare with peps_index_distance
+         *  3 = do peps and compare with bit quantized imp_indices
+         */
+        void set_params(int ppi, int ids, int method);
+
+        // sets a lvl bound
+        void set_lvl_bound(int lvl, float bound);
+
+        // set all bounds to 0.0
+        void zero_lvl_bounds();
+
+        // adds an important index
+        void add_important_index(int i);
+
+        int get_store_lvl() {return store_lvl;}
+
+        /**
+         * Adds new points to the ep selector. After that we cannot modify any store variables.
+         * Assumes those points are in the index and will update lvls accordingly.
+         * WE ASSUME HERE ADD IS ONLY CALLED ONCE
+         */
+        void add_points(const float* x, int d, int n, int lvls, int32_t id0);
+
+        /**
+         * returns the distance to ep, fills ep and elvl with entry point id and entry lvl
+         */
+        float get(
+            const float* q,
+            DistanceComputer& qdis,
+            int32_t& ep,
+            int& elvl) const;
+
+        EntryPointSelector(int store_lvl, int store_ppi, int store_imp_indices,bool store_peps_indices,HNSW* index, int d);
+
+        ~EntryPointSelector() {};
+
+}
+
 struct HNSW {
     /**
      * [peps] workflow:
