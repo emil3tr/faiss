@@ -585,9 +585,8 @@ void IndexHNSW::add(idx_t n, const float* x) {
                 dc.set_query(x + (pt_id - n0) * d);
             });
 
-    // [peps]
-    if(IS_PEPS)
-        hnsw.peps_init(x, d, n, n0);
+            // [peps]
+            hnsw.epsel.add_points(x, d, n, n0, hnsw);
 }
 
 void IndexHNSW::reset() {

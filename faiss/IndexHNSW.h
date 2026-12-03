@@ -28,13 +28,6 @@ struct IndexHNSW;
  * link structure built on top */
 
 struct IndexHNSW : Index {
-    /**
-     * [peps]
-     * This must be set to true before doing anything else if peps should be
-     * used
-     */
-    bool IS_PEPS = false;
-
     using storage_idx_t = HNSW::storage_idx_t;
 
     // the link structure
@@ -142,13 +135,6 @@ struct IndexHNSW : Index {
 struct IndexHNSWFlat : IndexHNSW {
     IndexHNSWFlat();
     IndexHNSWFlat(int d, int M, MetricType metric = METRIC_L2);
-};
-
-// [peps]
-struct IndexHNSWPeps : IndexHNSWFlat {
-    IndexHNSWPeps(int d, int M) : IndexHNSWFlat(d, M) {
-        IS_PEPS = true;
-    }
 };
 
 /** Panorama implementation of IndexHNSWFlat following
