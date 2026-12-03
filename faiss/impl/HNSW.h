@@ -68,7 +68,7 @@ struct SearchParametersHNSW : SearchParameters {
 // [peps]
 struct EntryPointSelector {
 public:
-        using fip = std::pair<float, int32_t>
+        using fip = std::pair<float, int32_t>;
 private:
         // 0-indexed, we store eps from level 0 up to including this level
         int store_lvl;
@@ -77,8 +77,6 @@ private:
         // do we want to store the bit quantized imp_indices?
         // if <= 0 not, if > 0 will store store_imp_indices * 64 bits;
         int store_imp_indices;
-        // do we want to store the peps index value for each peps entry point?
-        bool store_peps_indices; 
         // stores the importand indices
         // we assume the user adds multiple of 64 number of indices here
         std::vector<int> imp_indices{};
@@ -114,17 +112,14 @@ private:
          * peps unit vectors, neg for negative ones.
          * size = store_lvl * index_d * store_ppi
          * 
+         * during adding, those floats will hold the simplified peps distance abs(v[i] +/- 1)
+         * after adding, they will hold the value of v[i]
+         * 
+         * mutable just for quick testing reasons
          */
-        std::vector<fip> pos;
-        std::vector<fip> neg;
+        mutable std::vector<fip> pos;
+        mutable std::vector<fip> neg;
        
-        /**
-         * stores the values of the ep vector at the peps index for each value in pos and neg
-         * is indexed the same way as pos and neg
-         */
-        std::vector<float> pos_val;
-        std::vector<float> neg_val;
-
         /**
          * stores the quantized bits for each added point
          * id0 is the first id that was added.
@@ -134,10 +129,16 @@ private:
         std::vector<int64_t> bits{};
         int id0{-1};
         
-        inline float dis_idis(float* a, fip pair_ptr, int i);
-        inline float dis_impdis(int64_t* a, int32_t id_b);
-        inline void fill_imp_ind_bits(float* v, int64_t* bits_to_fill);
+        inline float dis_impdis(int64_t* a, int32_t id_b) const;
+        inline void fill_imp_ind_bits(const float* v, int64_t* bits_to_fill) const;
 public:
+
+        /**
+         * Adds the tuple to the heap for the lvl and index if it is lower than
+         * the largest in there.
+         */
+        void heap_try_insert(int lvl, int i, float sign, fip dis_id_pair);
+
         /**
          * Returns pair in lvl lvl, peps index i, value at index vi and the jth one of them.
          */
@@ -146,7 +147,7 @@ public:
         /**
          * Fills the bounds such that [start, end) loops through all the param_ppi pairs.
          */
-        void fill_pair_bounds(int lvl, int i, float vi, fip* start, fip* end) const;
+        void fill_pair_bounds(int lvl, int i, float vi, fip** start, fip** end) const;
 
         /**
          * Sets the parameters for the index.
@@ -187,11 +188,11 @@ public:
             int32_t& ep,
             int& elvl) const;
 
-        EntryPointSelector(int store_lvl, int store_ppi, int store_imp_indices,bool store_peps_indices,HNSW* index, int d);
+        EntryPointSelector(int store_lvl, int store_ppi, int store_imp_indices,HNSW* index, int d);
 
         ~EntryPointSelector() {};
 
-}
+};
 
 struct HNSW {
     /**

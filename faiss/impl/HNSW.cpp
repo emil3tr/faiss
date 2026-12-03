@@ -24,8 +24,8 @@
 #include <faiss/impl/hnsw/MinimaxHeap.h>
 
 // [peps]
-#include <limits>
 #include <bit>
+#include <limits>
 
 // [peps]
 namespace {
@@ -218,55 +218,129 @@ void EntryPointSelector::add_points(
         int n,
         int lvls,
         int32_t id0) {
-            // cannot modifiy store now
-            store_fixed = true;
+    // cannot modifiy store now
+    store_fixed = true;
 
-            // set fixed variables
-            index_d = d;
-            index_lvls = lvls;
-            this->id0 = id0;
+    // set fixed variables
+    index_d = d;
+    index_lvls = lvls;
+    this->id0 = id0;
 
-            // check if important indices all set and sort them
-            FAISS_THROW_IF_MSG(imp_indices.size() != store_imp_indices * 64 "must add all important indices (store_imp_indices * 64)")
-            std::sort(imp_indices.begin(), imp_indices.end());
+    // check if important indices all set and sort them
+    FAISS_THROW_IF_MSG(
+            imp_indices.size() !=
+            store_imp_indices *
+                    64, "must add all important indices (store_imp_indices * 64)");
+    std::sort(imp_indices.begin(), imp_indices.end());
 
-            // init bits
-            bits = std::vector<int64_t>(n * store_imp_indices);
+    // init bits
+    bits = std::vector<int64_t>(n * store_imp_indices);
 
-    float* distances = new float[2 * peps_d];
-
+    // insert all vectors into the max heaps
     for (int i = 0; i < n; i++) {
-        fill_peps_distances_squared(x + d * i, distances, d);
-        for (int j = 0; j < 2 * peps_d; j++) {
-            float cur_dis = distances[j];
-            int32_t cur_id = id0 + i;
-            int cur_lvl = levels[cur_id];
-            for (int k = peps_nlvls * j; k < peps_nlvls * j + cur_lvl; k++) {
-                if (peps_ep_ids[k] == -1 || cur_dis < peps_ep_dis[k]) {
-                    peps_ep_dis[k] = cur_dis;
-                    peps_ep_ids[k] = cur_id;
-                }
+        const float* v = x + i * d;
+        int32_t id = id0 + i;
+        int lvl = index->levels[id] - 1;
+        for (int j = 0; j < d; j++) {
+            float pos_dis = 1 - v[j];
+            float neg_dis = 1 + v[j];
+            for (int l = 0; l <= std::min(store_lvl, lvl); l++) {
+                heap_try_insert(l, j, 1.0, std::make_pair(pos_dis, id));
+                heap_try_insert(l, j, -1.0, std::make_pair(neg_dis, id));
             }
         }
     }
 
-    delete[] distances;           
-
+    // sort them best first and replace distance with largest elem
+    for(int lvl = 0; lvl < store_lvl; lvl++) {
+        for(int i = 0; i < d; i++) {
+            fip* start;
+            fip* end;
+            fill_pair_bounds(lvl, i, 1.0, &start, &end);
+            std::sort_heap(start, end);
+            for(fip* j = start; j < end; j++) {
+                j->first = x[(j->second - id0)*d + i];
+            }
+            fill_pair_bounds(lvl, i, -1.0, &start, &end);
+            std::sort_heap(start, end);
+            for(fip* j = start; j < end; j++) {
+                j->first = x[(j->second - id0)*d + i];
+            }
         }
+    }
+
+    // quantize them into bitvector
+    for(int i = 0; i < n; i++) {
+        fill_imp_ind_bits((x + i*d), (bits.data() + i*store_imp_indices));
+    }
+
+}
 
 float EntryPointSelector::get(
         const float* q,
         DistanceComputer& qdis,
         int32_t& ep,
         int& elvl) const {
-    return 0.0f;
+    float candidate_id = -1;
+    float candidate_distance = std::numeric_limits<float>::max();
+
+    if(param_method == 0) {
+        ep = index->entry_point;
+        elvl = index->max_level;
+        return qdis(ep);
+    }
+
+    std::vector<int32_t> peps_ids(param_ids);
+    std::vector<int64_t> q_bits(store_imp_indices);
+    if(param_method == 3) {
+        fill_imp_ind_bits(q, q_bits.data());
+    }
+    get_vec_max_abs_ind(q, index_d, peps_ids.data(), param_ids);
+    fip* start; fip* end;
+
+    for(int lvl = 0; lvl <= std::min(store_lvl, index_lvls - 1); lvl++) {
+        for(int32_t i : peps_ids) {
+            fill_pair_bounds(lvl, i, q[i], &start, &end);
+            for(fip* p = start; p < end; p++) {
+                if(p->second < 0) continue;
+                float cur_dis{0.0};
+                switch (param_method)
+                {
+                case 1:
+                    cur_dis = qdis(p->second);
+                    break;
+                case 2:
+                    cur_dis = std::abs(q[i] - p->first);
+                    break;
+                case 3:
+                    cur_dis = dis_impdis(q_bits.data(), p->second);
+                    break;
+                default:
+                    break;
+                }
+                if(cur_dis < candidate_distance) {
+                    candidate_distance = cur_dis;
+                    candidate_id = p->second;
+                }
+            }
+        }        
+    }
+
+    if(candidate_id == -1) {
+        ep = index->entry_point;
+        elvl = index->max_level;
+        return qdis(ep);
+    } else {
+        ep = candidate_id;
+        elvl = index->levels[ep] - 1;
+        return qdis(ep);
+    }
 }
 
 EntryPointSelector::EntryPointSelector(
         int store_lvl,
         int store_ppi,
         int store_imp_indices,
-        bool store_peps_indices,
         HNSW* index,
         int d)
         : store_lvl{store_lvl},
@@ -276,45 +350,31 @@ EntryPointSelector::EntryPointSelector(
           param_ppi{store_ppi},
           param_ids{1},
           index{index},
-          index_d{d},
-          store_peps_indices{store_peps_indices}
-           {
+          index_d{d} {
     fip init_pair = std::make_pair(std::numeric_limits<float>::max(), -1);
     pos = std::vector<fip>(store_lvl * index_d * store_ppi, init_pair);
     neg = std::vector<fip>(store_lvl * index_d * store_ppi, init_pair);
-    neg_val = std::vector<float>(store_lvl * index_d * store_ppi, 0.0);
-    pos_val = std::vector<float>(store_lvl * index_d * store_ppi, 0.0);
 }
 
-inline float EntryPointSelector::dis_idis(float* a, fip pair_ptr, int i) {
-    std::ptrdiff_t ptrd{};
-    if(a[i] >= 0) {
-        ptrd = pair_ptr - pos.data();
-        return std::abs(a[i] - pos_val[ptrd]);
-    } else {
-        ptrd = pair_ptr - neg.data();
-        return std::abs(a[i] - neg_val[ptrd]);
-    }
-}
 
-inline float EntryPointSelector::dis_impdis(int64_t* a, int32_t id_b) {
+inline float EntryPointSelector::dis_impdis(int64_t* a, int32_t id_b) const {
     int res = 0;
     int start = (id_b - id0) * store_imp_indices;
-    for(int i = 0; i < store_imp_indices; i++) {
-        res += std::popcount(a[i] & bits[start + i]);
+    for (int i = 0; i < store_imp_indices; i++) {
+        res += popcount64(a[i] & bits[start + i]);
     }
-    return std::static_cast<float>(64*store_imp_indices - res);
+    return static_cast<float>(64 * store_imp_indices - res);
 }
 
 inline void EntryPointSelector::fill_imp_ind_bits(
-        float* v,
-        int64_t* bits_to_fill) {
+        const float* v,
+        int64_t* bits_to_fill) const {
     int64_t ONE{1L};
-    for(int i = 0; i < store_imp_indices; i++) {
+    for (int i = 0; i < store_imp_indices; i++) {
         int64_t b{0L};
-        for(int j = 0; j < 64; j++) {
-            int ind = imp_indices[i*64 + j];
-            if(v[ind] >= 0.0) {
+        for (int j = 0; j < 64; j++) {
+            int ind = imp_indices[i * 64 + j];
+            if (v[ind] >= 0.0) {
                 b |= (ONE << j);
             }
         }
@@ -322,7 +382,22 @@ inline void EntryPointSelector::fill_imp_ind_bits(
     }
 }
 
-inline fip EntryPointSelector::get_pair(int lvl, int i, float vi, int j) const {
+void EntryPointSelector::heap_try_insert(
+        int lvl,
+        int i,
+        float sign,
+        fip dis_id_pair) {
+    fip* start;
+    fip* end;
+    fill_pair_bounds(lvl, i, sign, &start, &end);
+    if(*start > dis_id_pair) {
+        std::pop_heap(start, end);
+        *(end - 1) = dis_id_pair;
+        std::push_heap(start, end);
+    }
+}
+
+inline EntryPointSelector::fip EntryPointSelector::get_pair(int lvl, int i, float vi, int j) const {
     if (vi >= 0) {
         return pos[lvl * (index_d * store_ppi) + i * store_ppi + j];
     } else {
@@ -334,17 +409,21 @@ void EntryPointSelector::fill_pair_bounds(
         int lvl,
         int i,
         float vi,
-        fip* start,
-        fip* end) const {
-    start = (vi >= 0.0) ? pos.data() : neg.data();
-    start += lvl * (index_d * store_ppi) + i * store_ppi;
-    end = start + store_ppi;
+        fip** start,
+        fip** end) const {
+    *start = (vi >= 0.0) ? pos.data() : neg.data();
+    *start += lvl * (index_d * store_ppi) + i * store_ppi;
+    *end = *start + store_ppi;
 }
 
 void EntryPointSelector::set_params(int ppi, int ids, int method) {
-    FAISS_THROW_IF_MSG(ppi > store_ppi, "set too many ppi, does not store that many");
-    FAISS_THROW_IF_MSG(ids > index_d, "set more ids than index has dimensions")
-    FAISS_THROW_IF_MSG(method < 0 || method > 3, "method out of bounds");
+    FAISS_THROW_IF_MSG(
+            ppi > store_ppi, "set too many ppi, does not store that many");
+    FAISS_THROW_IF_MSG((ids > index_d), "set more ids than index has dimensions");
+    FAISS_THROW_IF_MSG((method < 0 || method > 3), "method out of bounds");
+    FAISS_THROW_IF_MSG(
+            (method == 3 && !store_imp_indices),
+            "cannot use imp_indices if we do not store them");
 
     param_ppi = ppi;
     param_ids = ids;
@@ -357,13 +436,14 @@ void EntryPointSelector::set_lvl_bound(int lvl, float bound) {
 }
 
 void EntryPointSelector::zero_lvl_bounds() {
-    for( float& b : param_lvl_bounds) {
+    for (float& b : param_lvl_bounds) {
         b = 0.0;
     }
 }
 
 void EntryPointSelector::add_important_index(int i) {
-    FAISS_THROW_IF_MSG(store_fixed, "already added, cannot modify store params");
+    FAISS_THROW_IF_MSG(
+            store_fixed, "already added, cannot modify store params");
     imp_indices.push_back(i);
 }
 
