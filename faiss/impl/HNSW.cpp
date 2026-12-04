@@ -56,6 +56,7 @@ void fill_peps_distances_squared(const float* vec, float* res, int d) {
  * valid indices.
  */
 void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
+    if(n < 1) return;
     using fip = std::pair<float, int32_t>;
     std::priority_queue<fip, std::vector<fip>, std::greater<fip>> pq{};
 
@@ -115,7 +116,7 @@ void EntryPointSelector::add_points(
     }
 
     // insert all vectors into the max heaps
-    for (int i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         const float* v = x + i * d;
         int32_t id = id0 + i;
         int lvl = index.levels[id] - 1;
@@ -137,21 +138,21 @@ void EntryPointSelector::add_points(
             for (fip* j = r.first; j < r.second; j++) {
                 if (j->second < 0)
                     continue;
-                j->first = x[(j->second - id0) * d + i];
+                j->first = x[static_cast<size_t>(j->second - id0) * d + i];
             }
             r = get_pair_bounds(lvl, i, -1.0, false);
             std::sort_heap(r.first, r.second);
             for (fip* j = r.first; j < r.second; j++) {
                 if (j->second < 0)
                     continue;
-                j->first = x[(j->second - id0) * d + i];
+                j->first = x[static_cast<size_t>(j->second - id0) * d + i];
             }
         }
     }
 
     // quantize them into bitvector
     if (store_imp_d_count > 0) {
-        for (int i = 0; i < n; i++) {
+        for (size_t i = 0; i < n; i++) {
             fill_imp_ind_bits(
                     (x + i * d), (bits.data() + i * store_imp_d_count));
         }
@@ -170,6 +171,7 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
     // best candidates
     int32_t best_id = -1;
     float best_dis = std::numeric_limits<float>::max();
+    int best_lvl = -1;
     auto adj_best = [&best_id, &best_dis](float dis, int32_t id) -> bool {
         if (dis < best_dis) {
             best_dis = dis;
@@ -215,13 +217,16 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
                     default:
                         break;
                 }
-                found = adj_best(cur_dis, p->second);
+                if(cur_dis < param_lvl_bounds[lvl] && adj_best(cur_dis, p->second)) {
+                    found = true;
+                    best_lvl = lvl;
+                }
             }
         }
     }
 
     if (found) {
-        return {best_id, best_dis, qdis(best_id)};
+        return {best_id, best_lvl, qdis(best_id)};
     } else {
         return {index.entry_point, index.max_level, qdis(index.entry_point)};
     }
@@ -235,7 +240,7 @@ EntryPointSelector::EntryPointSelector(int maxlvl, int ppd, int imp_d_count) {
 
 inline float EntryPointSelector::dis_impdis(uint64_t* a, int32_t id_b) const {
     int res = 0;
-    int start = (id_b - id0) * store_imp_d_count;
+    int start = static_cast<size_t>(id_b - id0) * store_imp_d_count;
     for (int i = 0; i < store_imp_d_count; i++) {
         res += popcount64(a[i] ^ bits[start + i]);
     }
@@ -363,7 +368,7 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     store_maxlvl = std::min(store_maxlvl, store_nlvls - 1);
 
     // default-init the params
-    param_lvl_bounds = std::vector<float>(store_maxlvl, 0.0);
+    param_lvl_bounds = std::vector<float>(store_maxlvl + 1, 0.0);
     param_ppd = store_ppd;
     param_lds = std::min(store_d, 4);
     param_method = 0;
@@ -677,6 +682,8 @@ template void HNSW::shrink_neighbor_list<HNSW::C_similarity>(
         std::vector<HNSW::NodeDistFartherT<HNSW::C_similarity>>&,
         size_t,
         bool);
+
+namespace {
 
 using storage_idx_t = HNSW::storage_idx_t;
 
@@ -1003,6 +1010,7 @@ void add_links_starting_from_impl(
     locks.lock(pt_id);
 }
 
+} // namespace
 /// Finds neighbors and builds links with them, starting from an entry
 /// point. The own neighbor list is assumed to be locked.
 void HNSW::add_links_starting_from(
@@ -1068,7 +1076,7 @@ void hnsw_detail::search_neighbors_to_add(
 /**************************************************************
  * Building, parallel
  **************************************************************/
-
+namespace {
 /// Greedy update of the nearest entry point at a given level.
 template <class C>
 HNSWStats greedy_update_nearest_impl(
@@ -1146,6 +1154,8 @@ HNSWStats greedy_update_nearest_impl(
     }
 }
 
+} // namespace
+
 /// greedily update a nearest vector at a given level
 HNSWStats hnsw_detail::greedy_update_nearest(
         const HNSW& hnsw,
@@ -1164,7 +1174,7 @@ HNSWStats hnsw_detail::greedy_update_nearest(
 /**************************************************************
  * Deterministic addition subroutines
  **************************************************************/
-
+namespace {
 
 template <class C>
 void compute_forward_links_impl(
@@ -1338,6 +1348,7 @@ void merge_reverse_links_impl(
     }
 }
 
+} // namespace
 
 void HNSW::compute_forward_links_deterministic(
         DistanceComputer& ptdis,
@@ -1386,6 +1397,7 @@ void HNSW::merge_reverse_links_deterministic(
  * Searching
  **************************************************************/
 
+namespace {
 
 /** Helper to extract search parameters from HNSW and SearchParameters */
 inline void extract_search_params(
@@ -1691,6 +1703,7 @@ int search_from_candidates_rabitq_dispatch(
             params);
 }
 
+} // namespace
 
 /** Do a BFS on the candidates list. Public dispatcher: only handles the
  *  distance (CMax) flavor because its `MinimaxHeap` parameter is the
@@ -1918,6 +1931,7 @@ int hnsw_detail::search_from_candidates_panorama(
     return nres;
 }
 
+namespace {
 
 template <typename T, typename Container, typename Compare>
 void reservePriorityQueue(
@@ -2077,6 +2091,7 @@ TopCandidatesQueue<C> search_from_candidate_unbounded_fixVT(
     return top_candidates;
 }
 
+} // namespace
 
 /// Public dispatcher: only the distance (CMax) flavor is exposed because
 /// its return type — `std::priority_queue<HNSW::Node>` — is the CMax
@@ -2100,7 +2115,7 @@ std::priority_queue<HNSW::Node> hnsw_detail::search_from_candidate_unbounded(
     VisitedTableSet& vts = dynamic_cast<VisitedTableSet&>(*vt);
     return call(vts);
 }
-
+namespace {
 
 // just used as a lower bound for the minmaxheap, but it is set for heap
 // search
@@ -2395,6 +2410,7 @@ void search_level_0_impl(
     }
 }
 
+} // namespace
 
 HNSWStats HNSW::search(
         DistanceComputer& qdis,
@@ -2482,4 +2498,4 @@ void HNSW::permute_entries(const idx_t* map) {
     neighbors = std::move(new_neighbors);
 }
 
-} // namespace
+} // namespace faiss
