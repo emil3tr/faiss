@@ -76,13 +76,14 @@ struct SearchParametersHNSW : SearchParameters {
  * Total peps workflow:
  * + Set 'store_' params
  * + Add vectors (IndexHNSW will call add_points())
- * + Set other params
+ * + Set other params, set stats collection
  * + Use the index
  */
 struct EntryPointSelector {
    private:
     using fip = std::pair<float, int32_t>;
     using fip_range = std::pair<fip*, fip*>;
+    using const_fip_range = std::pair<const fip*, const fip*>;
 
     /**
      * All levels inside EntryPointSelector are 0-indexed.
@@ -178,7 +179,8 @@ struct EntryPointSelector {
      * index and value at index. If truncate, will truncate it to a max length
      * of param_ppi.
      */
-    fip_range get_pair_bounds(int lvl, int i, float vi, bool truncate) const;
+    fip_range get_pair_bounds(int lvl, int i, float vi, bool truncate);
+    const_fip_range get_pair_bounds(int lvl, int i, float vi, bool truncate) const;
 
     /**
      * Finish the phase of selecting the store_ parameters. This will
@@ -186,7 +188,7 @@ struct EntryPointSelector {
      * fix the lengths of the various storage-vectors.
      * It will also check if all the parameters make sense.
      */
-    void fix_store(int d, int nlvls, int id0);
+    void fix_store(int d, int nlvls, int id0, int n);
 
    public:
     void set_store_maxlvl(int to);
@@ -243,19 +245,6 @@ struct EntryPointSelector {
 
 struct HNSW {
     EntryPointSelector epsel{};
-    /**
-     * [peps] workflow:
-     * 1) Set IS_PEPS in the IndexHNSWFlat (or use IndexHNSWPeps)
-     * 2) add the vectors to the index by calling add
-     * (IndexHNSW calls peps_init)
-     * 4) toggle on/off with peps_set_enabled, set parameters and stats
-     * collection
-     */
-    bool peps_inited = false;  // all peps vectors inited
-    bool peps_enabled = false; // peps should be used to select entry point
-
-    void peps_init(const float* x, int d, int n, int32_t id0);
-    void peps_set_enabled(bool enabled);
 
     bool bstats_enabled = false; // collect basic stats
     void peps_set_bstats(bool enable, int n = -1);
@@ -270,60 +259,6 @@ struct HNSW {
     void peps_set_astats(bool enable, int n = -1);
     mutable std::vector<double> a_time;
     mutable std::vector<double> a_peps_time;
-
-    int peps_ptc = 1; // points to check search the best amount peps points for
-                      // entry points
-    void peps_set_ptc(int ptc);
-
-    /*
-     * The size of this vector is peps_nlvls after peps was fully inited.
-     * The entry point chosen will be the one in the lowest layer that satisfies
-     * qdis(p) < peps_lvl_bounds[layer(p)-1]. If we do not find one, we use the
-     * default one.
-     * Inited to 0.0.
-     */
-    std::vector<float> peps_lvl_bounds;
-    /**
-     * Sets the bound for a layer. Assumes the layers are 1-indexed with 1 as
-     * lowest.
-     */
-    void peps_set_lvl_bound(int layer, float bound);
-    void peps_set_lvl_bound4(float b1, float b2, float b3, float b4);
-
-    int peps_d = 0;     // dimension
-    int peps_nlvls = 0; // number of levels
-    /**
-     * Stores the entry point ids. If L is the number of levels and the largest
-     * absolute index is at point i and p = {the entry is negative} we find the
-     * entry point for level 1 at: L*(2*i+p).
-     */
-    std::vector<int32_t> peps_ep_ids;
-    std::vector<float> peps_ep_dis;
-
-#ifndef SWIG
-
-    /**
-     * Sets start and end such that [start, end) contain the possible eps for
-     * the lowest layer upwards. i is the largest index and vi the value at that
-     * index.
-     */
-    inline void peps_fill_epsearch_bounds(int& start, int& end, int i, float vi)
-            const;
-
-    /**
-     * Get the entry point and level for a query vector q.
-     *
-     * @param ep Fills in entry point there.
-     * @param elvl Fills in entry level there (0 indexed).
-     * @return Distance to the entry point.
-     */
-    float peps_get(
-            const float* q,
-            DistanceComputer& qdis,
-            int32_t& ep,
-            int& elvl) const;
-
-#endif
 
     /// internal storage of vectors (32 bits: this is expensive)
     using storage_idx_t = int32_t;

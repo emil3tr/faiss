@@ -79,51 +79,14 @@ void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
 // [peps]
 namespace faiss {
 
-void HNSW::peps_init(const float* x, int d, int n, int32_t id0) {
-    if (!peps_inited) {
-        peps_d = d;
-        peps_nlvls = max_level + 1;
-        peps_ep_ids = std::vector<int32_t>(peps_d * 2 * peps_nlvls, -1);
-        peps_ep_dis = std::vector<float>(peps_d * 2 * peps_nlvls, 0.0);
-        peps_lvl_bounds = std::vector<float>(peps_nlvls, 0.0);
-        peps_inited = true;
-    }
-
-    float* distances = new float[2 * peps_d];
-
-    for (int i = 0; i < n; i++) {
-        fill_peps_distances_squared(x + d * i, distances, d);
-        for (int j = 0; j < 2 * peps_d; j++) {
-            float cur_dis = distances[j];
-            int32_t cur_id = id0 + i;
-            int cur_lvl = levels[cur_id];
-            for (int k = peps_nlvls * j; k < peps_nlvls * j + cur_lvl; k++) {
-                if (peps_ep_ids[k] == -1 || cur_dis < peps_ep_dis[k]) {
-                    peps_ep_dis[k] = cur_dis;
-                    peps_ep_ids[k] = cur_id;
-                }
-            }
-        }
-    }
-
-    delete[] distances;
-}
-
-void HNSW::peps_set_enabled(bool enabled) {
-    if (enabled && !peps_inited) {
-        FAISS_THROW_MSG("peps cannot be enabled before inited");
-    }
-    peps_enabled = enabled;
-}
-
 void HNSW::peps_set_bstats(bool enable, int n) {
     if (enable && n > 0) {
-        peps_nlvls = max_level + 1;
+        int nlvls = max_level + 1;
         b_dis_ep.resize(n);
         b_entry_layer.resize(n);
-        b_discomp_layer.resize(n * peps_nlvls);
-        b_nhops_layer.resize(n * peps_nlvls);
-        b_dis_layer.resize(n * peps_nlvls);
+        b_discomp_layer.resize(n * nlvls);
+        b_nhops_layer.resize(n * nlvls);
+        b_dis_layer.resize(n * nlvls);
     }
     bstats_enabled = enable;
 }
@@ -136,96 +99,18 @@ void HNSW::peps_set_astats(bool enable, int n) {
     astats_enabled = enable;
 }
 
-void HNSW::peps_set_ptc(int ptc) {
-    peps_ptc = ptc;
-}
-
-void HNSW::peps_set_lvl_bound(int layer, float bound) {
-    peps_lvl_bounds[layer - 1] = bound;
-}
-
-void HNSW::peps_set_lvl_bound4(float b1, float b2, float b3, float b4) {
-    peps_lvl_bounds[0] = b1;
-    peps_lvl_bounds[1] = b2;
-    peps_lvl_bounds[2] = b3;
-    peps_lvl_bounds[3] = b4;
-}
-
-inline void HNSW::peps_fill_epsearch_bounds(
-        int& start,
-        int& end,
-        int i,
-        float vi) const {
-    start = peps_nlvls * (2 * i + (vi < 0 ? 1 : 0));
-    end = start + peps_nlvls;
-}
-
-float HNSW::peps_get(
-        const float* q,
-        DistanceComputer& qdis,
-        int32_t& ep,
-        int& elvl) const {
-    int32_t candidate_ep = -1;
-    int candidate_level = max_level + 2;
-    float candidate_dis = 0;
-
-    if (!peps_enabled || peps_ptc <= 0) {
-        ep = entry_point;
-        elvl = max_level;
-        return qdis(entry_point);
-    }
-
-    std::vector<int32_t> peps_max_indices(peps_ptc);
-    get_vec_max_abs_ind(q, peps_d, peps_max_indices.data(), peps_ptc);
-
-    int32_t cur_i{0};
-    float cur_dis{0.0};
-    int start{0}, end{0};
-    int cur_lvl{0};
-    int cur_epid{0};
-
-    for (int i = 0; i < peps_ptc; i++) {
-        cur_i = peps_max_indices[i];
-        peps_fill_epsearch_bounds(start, end, cur_i, q[cur_i]);
-        for (int j = start; j < end; j++) {
-            cur_lvl = j - start;
-            cur_epid = peps_ep_ids[j];
-            if (cur_epid == -1 || cur_lvl >= candidate_level ||
-                peps_lvl_bounds[j] <= 0.0)
-                continue;
-            cur_dis = qdis(cur_epid);
-            if (cur_dis < peps_lvl_bounds[cur_lvl]) {
-                candidate_dis = cur_dis;
-                candidate_ep = cur_epid;
-                candidate_level = cur_lvl;
-            }
-        }
-    }
-
-    if (candidate_ep == -1) {
-        ep = entry_point;
-        elvl = max_level;
-        return qdis(entry_point);
-    } else {
-        ep = candidate_ep;
-        elvl = candidate_level;
-        return candidate_dis;
-    }
-}
-
 void EntryPointSelector::add_points(
         const float* x,
         int d,
         int n,
         int32_t id0,
-    const HNSW& index) {
-
+        const HNSW& index) {
     // we assume we only call once
     FAISS_THROW_IF_MSG(store_fixed, "only call add_points once");
     // fix the storage variables
-    fix_store(d, index.max_level+1, id0);
+    fix_store(d, index.max_level + 1, id0, n);
     // if we do not store anything
-    if(store_ppd == 0) {
+    if (store_ppd == 0) {
         return;
     }
 
@@ -245,28 +130,31 @@ void EntryPointSelector::add_points(
     }
 
     // sort them best first and replace distance with largest elem
-    for(int lvl = 0; lvl <= store_maxlvl; lvl++) {
-        for(int i = 0; i < d; i++) {
+    for (int lvl = 0; lvl <= store_maxlvl; lvl++) {
+        for (int i = 0; i < d; i++) {
             fip_range r = get_pair_bounds(lvl, i, 1.0, false);
             std::sort_heap(r.first, r.second);
-            for(fip* j = r.first; j < r.second; j++) {
-                if(j->second < 0) continue;
-                j->first = x[(j->second - id0)*d + i];
+            for (fip* j = r.first; j < r.second; j++) {
+                if (j->second < 0)
+                    continue;
+                j->first = x[(j->second - id0) * d + i];
             }
             r = get_pair_bounds(lvl, i, -1.0, false);
             std::sort_heap(r.first, r.second);
-            for(fip* j = r.first; j < r.second; j++) {
-                if(j->second < 0) continue;
-                j->first = x[(j->second - id0)*d + i];
+            for (fip* j = r.first; j < r.second; j++) {
+                if (j->second < 0)
+                    continue;
+                j->first = x[(j->second - id0) * d + i];
             }
         }
     }
 
     // quantize them into bitvector
-    if(store_imp_d_count > 0) {
-    for(int i = 0; i < n; i++) {
-        fill_imp_ind_bits((x + i*d), (bits.data() + i*store_imp_d_count));
-    }
+    if (store_imp_d_count > 0) {
+        for (int i = 0; i < n; i++) {
+            fill_imp_ind_bits(
+                    (x + i * d), (bits.data() + i * store_imp_d_count));
+        }
     }
 }
 
@@ -274,17 +162,16 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
         const float* q,
         DistanceComputer& qdis,
         const HNSW& index) const {
-    
     // if method 0 we simply return normal entry point
-    if(param_method == 0) {
+    if (param_method == 0) {
         return {index.entry_point, index.max_level, qdis(index.entry_point)};
     }
 
     // best candidates
     int32_t best_id = -1;
     float best_dis = std::numeric_limits<float>::max();
-    auto adj_best = [&best_id, &best_dis](dis, id) -> bool {
-        if(dis < best_dis) {
+    auto adj_best = [&best_id, &best_dis](float dis, int32_t id) -> bool {
+        if (dis < best_dis) {
             best_dis = dis;
             best_id = id;
             return true;
@@ -296,56 +183,55 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
     std::vector<int> peps_lds(param_lds);
     std::vector<uint64_t> q_bits(store_imp_d_count);
     get_vec_max_abs_ind(q, store_d, peps_lds.data(), param_lds);
-    if(param_method == 3) {
+    if (param_method == 3) {
         fill_imp_ind_bits(q, q_bits.data());
     }
 
-    fip_range r;
+    const_fip_range r;
     bool found = false;
 
-    for(int lvl = 0; lvl <= store_maxlvl; lvl++) {
+    for (int lvl = 0; lvl <= store_maxlvl; lvl++) {
         // already found on lower lvl
-        if(found) break;
+        if (found)
+            break;
         // loop over truncated bounds for each index
-        for(int32_t i : peps_lds) {
+        for (int32_t i : peps_lds) {
             r = get_pair_bounds(lvl, i, q[i], true);
-            for(fip* p = r.first; p < r.second; p++) {
+            for (const fip* p = r.first; p < r.second; p++) {
                 // is the tuple valid?
-                if(p->second < 0) continue;
+                if (p->second < 0)
+                    continue;
                 float cur_dis{0.0};
-                switch (param_method)
-                {
-                case 1:
-                    cur_dis = qdis(p->second);
-                    break;
-                case 2:
-                    cur_dis = std::abs(q[i] - p->first);
-                    break;
-                case 3:
-                    cur_dis = dis_impdis(q_bits.data(), p->second);
-                    break;
-                default:
-                    break;
+                switch (param_method) {
+                    case 1:
+                        cur_dis = qdis(p->second);
+                        break;
+                    case 2:
+                        cur_dis = std::abs(q[i] - p->first);
+                        break;
+                    case 3:
+                        cur_dis = dis_impdis(q_bits.data(), p->second);
+                        break;
+                    default:
+                        break;
                 }
-                found = adj_best(cur_dis, p->second); 
+                found = adj_best(cur_dis, p->second);
             }
-        }        
+        }
     }
 
-    if(found) {
+    if (found) {
         return {best_id, best_dis, qdis(best_id)};
     } else {
         return {index.entry_point, index.max_level, qdis(index.entry_point)};
     }
 }
 
-
-EntryPointSelector::EntryPointSelector(int maxlvl, int ppd, int imp_d_count)
-          {
-            set_store_maxlvl(maxlvl);
-            set_store_ppd(ppd);
-            set_store_imp_d_count(imp_d_count);
-          }
+EntryPointSelector::EntryPointSelector(int maxlvl, int ppd, int imp_d_count) {
+    set_store_maxlvl(maxlvl);
+    set_store_ppd(ppd);
+    set_store_imp_d_count(imp_d_count);
+}
 
 inline float EntryPointSelector::dis_impdis(uint64_t* a, int32_t id_b) const {
     int res = 0;
@@ -377,15 +263,19 @@ void EntryPointSelector::heap_try_insert(
         int i,
         float sign,
         fip dis_id_pair) {
-    auto [start, end] = get_pair_bounds(lvl, i, sign);
-    if(*start > dis_id_pair) {
+    auto [start, end] = get_pair_bounds(lvl, i, sign, false);
+    if (*start > dis_id_pair) {
         std::pop_heap(start, end);
         *(end - 1) = dis_id_pair;
         std::push_heap(start, end);
     }
 }
 
-inline EntryPointSelector::fip EntryPointSelector::get_pair(int lvl, int i, float vi, int j) const {
+inline EntryPointSelector::fip EntryPointSelector::get_pair(
+        int lvl,
+        int i,
+        float vi,
+        int j) const {
     if (vi >= 0) {
         return pos[lvl * (store_d * store_ppd) + i * store_ppd + j];
     } else {
@@ -397,23 +287,38 @@ auto EntryPointSelector::get_pair_bounds(
         int lvl,
         int i,
         float vi,
-        bool truncate) const -> fip_range {
+        bool truncate) -> fip_range {
     fip* start = (vi >= 0.0) ? pos.data() : neg.data();
     start += lvl * (store_d * store_ppd) + i * store_ppd;
     int addon = truncate ? param_ppd : store_ppd;
     return {start, start + addon};
 }
 
+auto EntryPointSelector::get_pair_bounds(
+        int lvl,
+        int i,
+        float vi,
+        bool truncate) const -> const_fip_range {
+    const fip* start = (vi >= 0.0) ? pos.data() : neg.data();
+    start += lvl * (store_d * store_ppd) + i * store_ppd;
+    int addon = truncate ? param_ppd : store_ppd;
+    return {start, start + addon};
+}
+
 void EntryPointSelector::set_params(int ppd, int lds, int method) {
-    FAISS_THROW_IF_MSG(ppd > store_ppd, "set too many ppd, does not store that many");
-    FAISS_THROW_IF_MSG((lds > store_d), "set more lds than index has dimensions");
-    FAISS_THROW_IF_MSG((ppd < 0 || lds < 0 || method < 0), "all params must be >= 0");
+    FAISS_THROW_IF_MSG(
+            ppd > store_ppd, "set too many ppd, does not store that many");
+    FAISS_THROW_IF_MSG(
+            (lds > store_d), "set more lds than index has dimensions");
+    FAISS_THROW_IF_MSG(
+            (ppd < 0 || lds < 0 || method < 0), "all params must be >= 0");
     FAISS_THROW_IF_MSG(!store_fixed, "can only set params after adding points");
     FAISS_THROW_IF_MSG((method > 3), "method out of bounds");
     FAISS_THROW_IF_MSG(
             (method == 3 && store_imp_d_count <= 0),
             "cannot use imp_indices if we do not store any");
-    FAISS_THROW_IF_MSG(method > 0 && store_ppd == 0, "cannot use peps if store_ppd = 0");
+    FAISS_THROW_IF_MSG(
+            method > 0 && store_ppd == 0, "cannot use peps if store_ppd = 0");
 
     param_ppd = ppd;
     param_lds = lds;
@@ -431,27 +336,28 @@ void EntryPointSelector::zero_param_lvl_bounds() {
     }
 }
 
-void EntryPointSelector::fix_store(int d, int nlvls, int id0) {
+void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     // cannot modifiy store anymore after this
     store_fixed = true;
 
     // set fixed variables
     store_d = d;
-    store_nlvls = lvls;
+    store_nlvls = nlvls;
     this->id0 = id0;
 
     // check if the important dimension params make sense
-    if(store_imp_d_count * 64 > store_d || store_imp_d_count * 64 != store_imp_d.size()) {
-        FAISS_THROW_MSG("storage of important dimensions malformed")
+    if (store_imp_d_count * 64 > store_d ||
+        store_imp_d_count * 64 != store_imp_d.size()) {
+        FAISS_THROW_MSG("storage of important dimensions malformed");
     }
     // sort them for better performance
     std::sort(store_imp_d.begin(), store_imp_d.end());
 
-    // init bits and pos and neg
+    // init  pos and neg
     bits = std::vector<uint64_t>(n * store_imp_d_count);
     fip init_pair = std::make_pair(std::numeric_limits<float>::max(), -1);
-    pos = std::vector<fip>((store_maxlvl+1) * store_d * store_ppd, init_pair);
-    neg = std::vector<fip>((store_maxlvl+1) * store_d * store_ppd, init_pair);
+    pos = std::vector<fip>((store_maxlvl + 1) * store_d * store_ppd, init_pair);
+    neg = std::vector<fip>((store_maxlvl + 1) * store_d * store_ppd, init_pair);
 
     // reduce store_maxlvl to index lvl if needed
     store_maxlvl = std::min(store_maxlvl, store_nlvls - 1);
@@ -461,29 +367,32 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0) {
     param_ppd = store_ppd;
     param_lds = std::min(store_d, 4);
     param_method = 0;
-   
 }
 
 void EntryPointSelector::set_store_maxlvl(int to) {
-    FAISS_THROW_IF_MSG(store_fixed, "cannot modify storage variables after adding");
+    FAISS_THROW_IF_MSG(
+            store_fixed, "cannot modify storage variables after adding");
     FAISS_THROW_IF_MSG(to < 0, "store_maxlvl must be >= 0");
     store_maxlvl = to;
 }
 
 void EntryPointSelector::set_store_ppd(int to) {
-    FAISS_THROW_IF_MSG(store_fixed, "cannot modify storage variables after adding");
+    FAISS_THROW_IF_MSG(
+            store_fixed, "cannot modify storage variables after adding");
     FAISS_THROW_IF_MSG(to < 0, "store_ppd must be >= 0");
     store_ppd = to;
 }
 
 void EntryPointSelector::set_store_imp_d_count(int to) {
-    FAISS_THROW_IF_MSG(store_fixed, "cannot modify storage variables after adding");
+    FAISS_THROW_IF_MSG(
+            store_fixed, "cannot modify storage variables after adding");
     FAISS_THROW_IF_MSG(to < 0, "store_imp_d_count must be >= 0");
     store_imp_d_count = to;
 }
-    
+
 void EntryPointSelector::set_imp_d(int i) {
-    FAISS_THROW_IF_MSG(store_fixed, "cannot modify storage variables after adding");
+    FAISS_THROW_IF_MSG(
+            store_fixed, "cannot modify storage variables after adding");
     FAISS_THROW_IF_MSG(i < 0, "important dimension must be >= 0");
     store_imp_d.push_back(i);
 }
@@ -507,7 +416,7 @@ void HNSW::set_nb_neighbors(int level_no, int n) {
     int cur_n = nb_neighbors(level_no);
     for (size_t i = level_no + 1; i < cum_nneighbor_per_level.size(); i++) {
         cum_nneighbor_per_level[i] += n - cur_n;
-    
+    }
 }
 
 int HNSW::cum_nb_neighbors(int layer_no) const {
@@ -769,8 +678,6 @@ template void HNSW::shrink_neighbor_list<HNSW::C_similarity>(
         size_t,
         bool);
 
-namespace {
-
 using storage_idx_t = HNSW::storage_idx_t;
 
 inline size_t pruned_neighbor_size(size_t max_size, float prune_headroom) {
@@ -890,9 +797,10 @@ void add_link_tpl(
     }
 }
 
-/** Templated body of `search_neighbors_to_add` — instantiated once per final
- * VisitedTable subclass × comparator so that `vt.set/advance` are inlined
- * and the cost of virtual dispatch is paid only once at the top of the call.
+/** Templated body of `search_neighbors_to_add` — instantiated once per
+ * final VisitedTable subclass × comparator so that `vt.set/advance` are
+ * inlined and the cost of virtual dispatch is paid only once at the top of
+ * the call.
  */
 template <typename VTType, class C>
 static void search_neighbors_to_add_fixVT(
@@ -927,7 +835,8 @@ static void search_neighbors_to_add_fixVT(
         hnsw.neighbor_range(currNode, level, &begin, &end);
 
         // The reference version is not used, but kept here because:
-        // 1. It is easier to switch back if the optimized version has a problem
+        // 1. It is easier to switch back if the optimized version has a
+        // problem
         // 2. It serves as a starting point for new optimizations
         // 3. It helps understand the code
         // 4. It ensures the reference version is still compilable if the
@@ -1094,8 +1003,6 @@ void add_links_starting_from_impl(
     locks.lock(pt_id);
 }
 
-} // namespace
-
 /// Finds neighbors and builds links with them, starting from an entry
 /// point. The own neighbor list is assumed to be locked.
 void HNSW::add_links_starting_from(
@@ -1136,7 +1043,8 @@ void HNSW::add_links_starting_from(
 /// Public dispatcher: always operates in distance (CMax) mode because its
 /// `priority_queue<HNSW::NodeDistCloser>` signature is the back-compat
 /// distance flavor. Internal callers that need similarity mode reach the
-/// templated implementation directly via `search_neighbors_to_add_dispatch`.
+/// templated implementation directly via
+/// `search_neighbors_to_add_dispatch`.
 void hnsw_detail::search_neighbors_to_add(
         HNSW& hnsw,
         DistanceComputer& qdis,
@@ -1160,7 +1068,7 @@ void hnsw_detail::search_neighbors_to_add(
 /**************************************************************
  * Building, parallel
  **************************************************************/
-
+} // namespace faiss
 namespace {
 
 /// Greedy update of the nearest entry point at a given level.
@@ -1240,8 +1148,6 @@ HNSWStats greedy_update_nearest_impl(
     }
 }
 
-} // namespace
-
 /// greedily update a nearest vector at a given level
 HNSWStats hnsw_detail::greedy_update_nearest(
         const HNSW& hnsw,
@@ -1299,8 +1205,8 @@ void compute_forward_links_impl(
         shrink_neighbor_list_inner<C>(
                 ptdis, link_targets, M, keep_max_size_level0 && (level == 0));
 
-        // pt_id is not reachable yet, so the snapshot stays immutable for the
-        // other points in this batch
+        // pt_id is not reachable yet, so the snapshot stays immutable for
+        // the other points in this batch
         size_t begin, end;
         hnsw.neighbor_range(pt_id, level, &begin, &end);
         size_t i = begin;
@@ -1540,9 +1446,9 @@ struct DefaultCandidateDistanceEvaluator {
 };
 
 /** RaBitQ's staged evaluator plugs into the same graph traversal as the
- * default distance computer. Each candidate first receives a 1-bit estimate;
- * the full code is evaluated only when its error bound can still beat the
- * current result threshold.
+ * default distance computer. Each candidate first receives a 1-bit
+ * estimate; the full code is evaluated only when its error bound can still
+ * beat the current result threshold.
  */
 struct RaBitQCandidateDistanceEvaluator {
     RaBitQDistanceComputer& rq;
@@ -1577,7 +1483,8 @@ struct RaBitQCandidateDistanceEvaluator {
 
 /** Templated body shared by the default and staged RaBitQ searches. The
  * evaluator changes only how a group of unvisited neighbors receives its
- * distance; traversal, result handling and stopping conditions stay identical.
+ * distance; traversal, result handling and stopping conditions stay
+ * identical.
  */
 template <typename VTType, class C, typename DistanceEvaluator>
 int search_from_candidates_fixVT(
@@ -1850,8 +1757,8 @@ int hnsw_detail::search_from_candidates_panorama(
         vt.set(v1);
     }
 
-    // Validate the index type so we can access cumulative sums, n_levels, and
-    // get the ability to compute partial dot products.
+    // Validate the index type so we can access cumulative sums, n_levels,
+    // and get the ability to compute partial dot products.
     const auto* panorama_index =
             dynamic_cast<const IndexHNSWFlatPanorama*>(index);
     FAISS_THROW_IF_NOT_MSG(
@@ -2204,7 +2111,8 @@ std::priority_queue<HNSW::Node> hnsw_detail::search_from_candidate_unbounded(
 
 namespace {
 
-// just used as a lower bound for the minmaxheap, but it is set for heap search
+// just used as a lower bound for the minmaxheap, but it is set for heap
+// search
 template <class C>
 int extract_k_from_ResultHandler(ResultHandler& res) {
     using RH = HeapBlockResultHandler<C>;
@@ -2255,9 +2163,7 @@ HNSWStats search_impl(
     if (astats_enabled) {
         peps_start_time = std::chrono::steady_clock::now();
     }
-    storage_idx_t nearest{};
-    int entry_level{};
-    float d_nearest = hnsw.epsel.get(q, qdis, nearest, entry_level, hnsw);
+    auto [nearest, entry_level, d_nearest] = hnsw.epsel.get(q, qdis, hnsw);
     if (astats_enabled) {
         std::chrono::duration<double, std::milli> dur =
                 std::chrono::steady_clock::now() - peps_start_time;
@@ -2268,35 +2174,35 @@ HNSWStats search_impl(
     if (bstats_enabled) {
         hnsw.b_dis_ep[qid] = d_nearest;
         hnsw.b_entry_layer[qid] = entry_level + 1;
-        for (int i = entry_level + 1; i < hnsw.peps_nlvls; i++) {
-            hnsw.b_discomp_layer[qid * hnsw.peps_nlvls + i] = -1;
-            hnsw.b_nhops_layer[qid * hnsw.peps_nlvls + i] = -1;
-            hnsw.b_dis_layer[qid * hnsw.peps_nlvls + i] = -1;
+        for (int i = entry_level + 1; i < (hnsw.max_level + 1); i++) {
+            hnsw.b_discomp_layer[qid * (hnsw.max_level + 1) + i] = -1;
+            hnsw.b_nhops_layer[qid * (hnsw.max_level + 1) + i] = -1;
+            hnsw.b_dis_layer[qid * (hnsw.max_level + 1) + i] = -1;
         }
     }
 
     for (int level = entry_level; level >= 1; level--) {
         // [peps]
         if (bstats_enabled) {
-            hnsw.b_dis_layer[qid * hnsw.peps_nlvls + level] = d_nearest;
+            hnsw.b_dis_layer[qid * (hnsw.max_level + 1) + level] = d_nearest;
         }
         HNSWStats local_stats = greedy_update_nearest_impl<C>(
                 hnsw, qdis, level, nearest, d_nearest);
         stats.combine(local_stats);
         // [peps]
         if (bstats_enabled) {
-            hnsw.b_discomp_layer[qid * hnsw.peps_nlvls + level] =
+            hnsw.b_discomp_layer[qid * (hnsw.max_level + 1) + level] =
                     local_stats.ndis;
-            hnsw.b_nhops_layer[qid * hnsw.peps_nlvls + level] =
+            hnsw.b_nhops_layer[qid * (hnsw.max_level + 1) + level] =
                     local_stats.nhops;
         }
     }
 
     // [peps]
     if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid * hnsw.peps_nlvls] = stats.ndis;
-        hnsw.b_nhops_layer[qid * hnsw.peps_nlvls] = stats.nhops;
-        hnsw.b_dis_layer[qid * hnsw.peps_nlvls] = d_nearest;
+        hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)] = stats.ndis;
+        hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)] = stats.nhops;
+        hnsw.b_dis_layer[qid * (hnsw.max_level + 1)] = d_nearest;
     }
 
     int ef = std::max(cur_efSearch, k);
@@ -2379,10 +2285,10 @@ HNSWStats search_impl(
 
     // [peps]
     if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid * hnsw.peps_nlvls] =
-                stats.ndis - hnsw.b_discomp_layer[qid * hnsw.peps_nlvls];
-        hnsw.b_nhops_layer[qid * hnsw.peps_nlvls] =
-                stats.nhops - hnsw.b_nhops_layer[qid * hnsw.peps_nlvls];
+        hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)] =
+                stats.ndis - hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)];
+        hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)] =
+                stats.nhops - hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)];
     }
     if (astats_enabled) {
         std::chrono::duration<double, std::milli> dur =
@@ -2440,8 +2346,8 @@ void search_level_0_impl(
                         nres,
                         params);
             case HNSW::SM_PANORAMA:
-                // Preserve the pre-enum behavior: search_level_0 did not use
-                // Panorama's progressive traversal and fell back to the
+                // Preserve the pre-enum behavior: search_level_0 did not
+                // use Panorama's progressive traversal and fell back to the
                 // ordinary HNSW candidate search.
                 return search_from_candidates_dispatch<C>(
                         hnsw,
@@ -2586,4 +2492,4 @@ void HNSW::permute_entries(const idx_t* map) {
     neighbors = std::move(new_neighbors);
 }
 
-} // namespace faiss
+} // namespace
