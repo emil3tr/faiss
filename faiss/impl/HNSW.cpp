@@ -1068,8 +1068,6 @@ void hnsw_detail::search_neighbors_to_add(
 /**************************************************************
  * Building, parallel
  **************************************************************/
-} // namespace faiss
-namespace {
 
 /// Greedy update of the nearest entry point at a given level.
 template <class C>
@@ -1167,7 +1165,6 @@ HNSWStats hnsw_detail::greedy_update_nearest(
  * Deterministic addition subroutines
  **************************************************************/
 
-namespace {
 
 template <class C>
 void compute_forward_links_impl(
@@ -1341,7 +1338,6 @@ void merge_reverse_links_impl(
     }
 }
 
-} // namespace
 
 void HNSW::compute_forward_links_deterministic(
         DistanceComputer& ptdis,
@@ -1390,7 +1386,6 @@ void HNSW::merge_reverse_links_deterministic(
  * Searching
  **************************************************************/
 
-namespace {
 
 /** Helper to extract search parameters from HNSW and SearchParameters */
 inline void extract_search_params(
@@ -1696,7 +1691,6 @@ int search_from_candidates_rabitq_dispatch(
             params);
 }
 
-} // namespace
 
 /** Do a BFS on the candidates list. Public dispatcher: only handles the
  *  distance (CMax) flavor because its `MinimaxHeap` parameter is the
@@ -1924,7 +1918,6 @@ int hnsw_detail::search_from_candidates_panorama(
     return nres;
 }
 
-namespace {
 
 template <typename T, typename Container, typename Compare>
 void reservePriorityQueue(
@@ -2084,7 +2077,6 @@ TopCandidatesQueue<C> search_from_candidate_unbounded_fixVT(
     return top_candidates;
 }
 
-} // namespace
 
 /// Public dispatcher: only the distance (CMax) flavor is exposed because
 /// its return type — `std::priority_queue<HNSW::Node>` — is the CMax
@@ -2109,7 +2101,6 @@ std::priority_queue<HNSW::Node> hnsw_detail::search_from_candidate_unbounded(
     return call(vts);
 }
 
-namespace {
 
 // just used as a lower bound for the minmaxheap, but it is set for heap
 // search
@@ -2404,7 +2395,6 @@ void search_level_0_impl(
     }
 }
 
-} // namespace
 
 HNSWStats HNSW::search(
         DistanceComputer& qdis,
