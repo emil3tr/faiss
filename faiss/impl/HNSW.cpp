@@ -2174,7 +2174,9 @@ HNSWStats search_impl(
     auto peps_start_time = std::chrono::steady_clock::now();
     auto [nearest, entry_level, d_nearest] = hnsw.epsel.get(q, qdis, hnsw);
     hnsw.astats.peps_time[qid] =
-            (std::chrono::steady_clock::now() - peps_start_time).count();
+            std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - peps_start_time)
+                    .count();
     hnsw.astats.ep_lvl[qid] = entry_level;
 
     for (int level = entry_level; level >= 1; level--) {
@@ -2270,14 +2272,15 @@ HNSWStats search_impl(
     }
 
     vt.advance();
-
     // [peps]
     hnsw.astats.dcomp_per_lvl[astats_i] =
             stats.ndis - hnsw.astats.dcomp_per_lvl[astats_i];
     hnsw.astats.nhops_per_lvl[astats_i] =
             stats.nhops - hnsw.astats.nhops_per_lvl[astats_i];
     hnsw.astats.time[qid] =
-            (std::chrono::steady_clock::now() - start_time).count();
+            std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start_time)
+                    .count();
     return stats;
 }
 
