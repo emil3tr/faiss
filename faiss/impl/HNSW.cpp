@@ -56,7 +56,8 @@ void fill_peps_distances_squared(const float* vec, float* res, int d) {
  * valid indices.
  */
 void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
-    if(n < 1) return;
+    if (n < 1)
+        return;
     using fip = std::pair<float, int32_t>;
     std::priority_queue<fip, std::vector<fip>, std::greater<fip>> pq{};
 
@@ -80,24 +81,15 @@ void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
 // [peps]
 namespace faiss {
 
-void HNSW::peps_set_bstats(bool enable, int n) {
-    if (enable && n > 0) {
-        int nlvls = max_level + 1;
-        b_dis_ep.resize(n);
-        b_entry_layer.resize(n);
-        b_discomp_layer.resize(n * nlvls);
-        b_nhops_layer.resize(n * nlvls);
-        b_dis_layer.resize(n * nlvls);
-    }
-    bstats_enabled = enable;
-}
-
-void HNSW::peps_set_astats(bool enable, int n) {
-    if (enable && n > 0) {
-        a_time.resize(n);
-        a_peps_time.resize(n);
-    }
-    astats_enabled = enable;
+void AdvancedStats::init(int nlvls, int nstats) {
+    _nlvls = nlvls;
+    _nstats = nstats;
+    dcomp_per_lvl.resize(nlvls * nstats);
+    nhops_per_lvl.resize(nlvls * nstats);
+    qdis_per_lvl.resize(nlvls * nstats);
+    ep_lvl.resize(nstats);
+    time.resize(nstats);
+    peps_time.resize(nstats);
 }
 
 void EntryPointSelector::add_points(
@@ -193,11 +185,13 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
     bool found = false;
 
     for (int lvl = 0; lvl <= store_maxlvl; lvl++) {
-        // already found on lower lvl
-        if (found)
-            break;
+        // already found on lower lvl or level not choosable
+        if (param_lvl_bounds[lvl] <= 0.0 || (param_stop_early && found))
+            continue;
         // loop over truncated bounds for each index
         for (int32_t i : peps_lds) {
+            if (param_stop_early && found)
+                break;
             r = get_pair_bounds(lvl, i, q[i], true);
             for (const fip* p = r.first; p < r.second; p++) {
                 // is the tuple valid?
@@ -217,9 +211,12 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
                     default:
                         break;
                 }
-                if(cur_dis < param_lvl_bounds[lvl] && adj_best(cur_dis, p->second)) {
+                if (cur_dis < param_lvl_bounds[lvl] &&
+                    adj_best(cur_dis, p->second)) {
                     found = true;
                     best_lvl = lvl;
+                    if (param_stop_early)
+                        break;
                 }
             }
         }
@@ -241,10 +238,10 @@ EntryPointSelector::EntryPointSelector(int maxlvl, int ppd, int imp_d_count) {
 inline float EntryPointSelector::dis_impdis(uint64_t* a, int32_t id_b) const {
     int res = 0;
     int start = static_cast<size_t>(id_b - id0) * store_imp_d_count;
-    for (int i = 0; i < store_imp_d_count; i++) {
+    for (int i = 0; i < param_imp_d_count; i++) {
         res += popcount64(a[i] ^ bits[start + i]);
     }
-    return static_cast<float>(res);
+    return static_cast<float>(res) / static_cast<float>(param_imp_d_count * 64);
 }
 
 inline void EntryPointSelector::fill_imp_ind_bits(
@@ -310,13 +307,19 @@ auto EntryPointSelector::get_pair_bounds(
     return {start, start + addon};
 }
 
-void EntryPointSelector::set_params(int ppd, int lds, int method) {
+void EntryPointSelector::set_params(
+        int ppd,
+        int lds,
+        int method,
+        int imp_d_count,
+        bool stop_early) {
     FAISS_THROW_IF_MSG(
             ppd > store_ppd, "set too many ppd, does not store that many");
     FAISS_THROW_IF_MSG(
             (lds > store_d), "set more lds than index has dimensions");
     FAISS_THROW_IF_MSG(
-            (ppd < 0 || lds < 0 || method < 0), "all params must be >= 0");
+            (ppd < 0 || lds < 0 || method < 0 || imp_d_count < 0),
+            "all params must be >= 0");
     FAISS_THROW_IF_MSG(!store_fixed, "can only set params after adding points");
     FAISS_THROW_IF_MSG((method > 3), "method out of bounds");
     FAISS_THROW_IF_MSG(
@@ -324,10 +327,15 @@ void EntryPointSelector::set_params(int ppd, int lds, int method) {
             "cannot use imp_indices if we do not store any");
     FAISS_THROW_IF_MSG(
             method > 0 && store_ppd == 0, "cannot use peps if store_ppd = 0");
+    FAISS_THROW_IF_MSG(
+            imp_d_count > store_imp_d_count,
+            "do not store that many important dimensions");
 
     param_ppd = ppd;
     param_lds = lds;
     param_method = method;
+    param_imp_d_count = imp_d_count;
+    param_stop_early = stop_early;
 }
 
 void EntryPointSelector::set_param_lvl_bound(int lvl, float bound) {
@@ -372,6 +380,8 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     param_ppd = store_ppd;
     param_lds = std::min(store_d, 4);
     param_method = 0;
+    param_stop_early = false;
+    param_imp_d_count = store_imp_d_count;
 }
 
 void EntryPointSelector::set_store_maxlvl(int to) {
@@ -2140,13 +2150,8 @@ HNSWStats search_impl(
         int32_t qid,
         const float* q) {
     // [peps]
-    bool bstats_enabled = hnsw.bstats_enabled && qid < hnsw.b_dis_ep.size();
-    bool astats_enabled = hnsw.astats_enabled && qid < hnsw.a_time.size();
-    std::chrono::time_point<std::chrono::steady_clock> start_time,
-            peps_start_time;
-    if (astats_enabled) {
-        start_time = std::chrono::steady_clock::now();
-    }
+    auto start_time = std::chrono::steady_clock::now();
+    size_t astats_i = qid * hnsw.astats._nlvls;
 
     HNSWStats stats;
     if (hnsw.entry_point == -1) {
@@ -2166,50 +2171,27 @@ HNSWStats search_impl(
 
     //  greedy search on upper levels
     // [peps]
-    if (astats_enabled) {
-        peps_start_time = std::chrono::steady_clock::now();
-    }
+    auto peps_start_time = std::chrono::steady_clock::now();
     auto [nearest, entry_level, d_nearest] = hnsw.epsel.get(q, qdis, hnsw);
-    if (astats_enabled) {
-        std::chrono::duration<double, std::milli> dur =
-                std::chrono::steady_clock::now() - peps_start_time;
-        hnsw.a_peps_time[qid] = dur.count();
-    }
-
-    // [peps]
-    if (bstats_enabled) {
-        hnsw.b_dis_ep[qid] = d_nearest;
-        hnsw.b_entry_layer[qid] = entry_level + 1;
-        for (int i = entry_level + 1; i < (hnsw.max_level + 1); i++) {
-            hnsw.b_discomp_layer[qid * (hnsw.max_level + 1) + i] = -1;
-            hnsw.b_nhops_layer[qid * (hnsw.max_level + 1) + i] = -1;
-            hnsw.b_dis_layer[qid * (hnsw.max_level + 1) + i] = -1;
-        }
-    }
+    hnsw.astats.peps_time[qid] =
+            (std::chrono::steady_clock::now() - peps_start_time).count();
+    hnsw.astats.ep_lvl[qid] = entry_level;
 
     for (int level = entry_level; level >= 1; level--) {
         // [peps]
-        if (bstats_enabled) {
-            hnsw.b_dis_layer[qid * (hnsw.max_level + 1) + level] = d_nearest;
-        }
+        hnsw.astats.qdis_per_lvl[astats_i + level] = d_nearest;
         HNSWStats local_stats = greedy_update_nearest_impl<C>(
                 hnsw, qdis, level, nearest, d_nearest);
         stats.combine(local_stats);
         // [peps]
-        if (bstats_enabled) {
-            hnsw.b_discomp_layer[qid * (hnsw.max_level + 1) + level] =
-                    local_stats.ndis;
-            hnsw.b_nhops_layer[qid * (hnsw.max_level + 1) + level] =
-                    local_stats.nhops;
-        }
+        hnsw.astats.dcomp_per_lvl[astats_i + level] = local_stats.ndis;
+        hnsw.astats.nhops_per_lvl[astats_i + level] = local_stats.nhops;
     }
 
     // [peps]
-    if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)] = stats.ndis;
-        hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)] = stats.nhops;
-        hnsw.b_dis_layer[qid * (hnsw.max_level + 1)] = d_nearest;
-    }
+    hnsw.astats.dcomp_per_lvl[astats_i] = stats.ndis;
+    hnsw.astats.nhops_per_lvl[astats_i] = stats.nhops;
+    hnsw.astats.qdis_per_lvl[astats_i] = d_nearest;
 
     int ef = std::max(cur_efSearch, k);
     if (bounded_queue) {
@@ -2290,17 +2272,12 @@ HNSWStats search_impl(
     vt.advance();
 
     // [peps]
-    if (bstats_enabled) {
-        hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)] =
-                stats.ndis - hnsw.b_discomp_layer[qid * (hnsw.max_level + 1)];
-        hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)] =
-                stats.nhops - hnsw.b_nhops_layer[qid * (hnsw.max_level + 1)];
-    }
-    if (astats_enabled) {
-        std::chrono::duration<double, std::milli> dur =
-                std::chrono::steady_clock::now() - start_time;
-        hnsw.a_time[qid] = dur.count();
-    }
+    hnsw.astats.dcomp_per_lvl[astats_i] =
+            stats.ndis - hnsw.astats.dcomp_per_lvl[astats_i];
+    hnsw.astats.nhops_per_lvl[astats_i] =
+            stats.nhops - hnsw.astats.nhops_per_lvl[astats_i];
+    hnsw.astats.time[qid] =
+            (std::chrono::steady_clock::now() - start_time).count();
     return stats;
 }
 

@@ -519,6 +519,9 @@ void IndexHNSW::search(
         const SearchParameters* params) const {
     FAISS_THROW_IF_NOT(k > 0);
 
+    // [peps]
+    hnsw.astats.init(hnsw.max_level + 1, n);
+
     if (is_similarity_metric(this->metric_type)) {
         using RH = HeapBlockResultHandler<HNSW::C_similarity>;
         RH bres(n, distances, labels, k);

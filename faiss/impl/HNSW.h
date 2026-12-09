@@ -124,6 +124,10 @@ struct EntryPointSelector {
     int param_ppd{0};
     /* Amount of largest dimensions to check. */
     int param_lds{0};
+    /* Amount of 64bits compressed importand dimensions to compare. */
+    int param_imp_d_count{0};
+    /* Stop early when viable entry point found? */
+    bool param_stop_early{false};
     /**
      *  0 = use normal entry point, no peps
      *  1 = do peps and compare with full distance
@@ -207,7 +211,7 @@ struct EntryPointSelector {
      *  2 = do peps and compare with peps_index_distance
      *  3 = do peps and compare with bit quantized imp_indices
      */
-    void set_params(int ppd, int lds, int method);
+    void set_params(int ppd, int lds, int method, int imp_d_count, bool stop_early);
 
     /**
      * Sets bound for that level.
@@ -243,22 +247,32 @@ struct EntryPointSelector {
     ~EntryPointSelector() {};
 };
 
+struct AdvancedStats {
+    int _nlvls{0};
+    int _nstats{0};
+    /**
+     * per_layer vectors have size nlvls * nstats and contain entry for query i and
+     * layer j at point i * nlvls + j;
+     * 
+     * Vector entries are only defined for the entries 0 ... ep_lvl. All others are arbitrary.
+     */
+    mutable std::vector<int> dcomp_per_lvl;
+    mutable std::vector<int> nhops_per_lvl;
+    mutable std::vector<float> qdis_per_lvl;
+    /* 0-indexed */
+    mutable std::vector<int> ep_lvl;
+    mutable std::vector<double> time;
+    mutable std::vector<double> peps_time;
+
+    AdvancedStats() = default;
+    ~AdvancedStats() = default;
+
+    void init(int nlvls, int nstats);
+};
+
 struct HNSW {
     EntryPointSelector epsel{};
-
-    bool bstats_enabled = false; // collect basic stats
-    void peps_set_bstats(bool enable, int n = -1);
-    // for simplicity we guarantee that these always have the same size
-    mutable std::vector<float> b_dis_ep;
-    mutable std::vector<int> b_discomp_layer;
-    mutable std::vector<int> b_nhops_layer;
-    mutable std::vector<float> b_dis_layer;
-    mutable std::vector<int> b_entry_layer;
-
-    bool astats_enabled = false; // collect advanced stats
-    void peps_set_astats(bool enable, int n = -1);
-    mutable std::vector<double> a_time;
-    mutable std::vector<double> a_peps_time;
+    mutable AdvancedStats astats{};
 
     /// internal storage of vectors (32 bits: this is expensive)
     using storage_idx_t = int32_t;
