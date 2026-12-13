@@ -26,10 +26,12 @@
 // [peps]
 #include <bit>
 #include <limits>
+#include <immintrin.h>
 
 // [peps]
 namespace {
 
+    using compressed_t = faiss::EntryPointSelector::compressed_t;
 /**
  * Calculates the squared distances to the d * 2 polar entry points and places
  * them into res. res[i*2 + j] has distance to ith vector and positive if j=0,
@@ -55,27 +57,68 @@ void fill_peps_distances_squared(const float* vec, float* res, int d) {
  * ret_arr. Expects that size(ret_arr) <= d and then guarantees that all are
  * valid indices.
  */
-void get_vec_max_abs_ind(const float* v, int d, int32_t* ret_arr, int n) {
-    if (n < 1)
-        return;
-    using fip = std::pair<float, int32_t>;
-    std::priority_queue<fip, std::vector<fip>, std::greater<fip>> pq{};
 
-    for (int i = 0; i < d; i++) {
-        if (pq.size() < n) {
-            pq.push(std::make_pair(std::abs(v[i]), i));
-        } else if (std::abs(v[i]) > pq.top().first) {
-            pq.pop();
-            pq.push(std::make_pair(std::abs(v[i]), i));
-        }
+// Assumes n >= 16 (and n <= INT32_MAX)
+std::array<int32_t, 16> get_vec_max_abs_ind(const float* data, size_t n) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+
+    // Two independent 8-lane chains (16 lanes total)
+    __m256 max_vals_0 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(data));
+    __m256 max_vals_1 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(data + 8));
+
+    __m256i max_idxs_0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256i max_idxs_1 = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
+
+    __m256i curr_idxs_0 = max_idxs_0;
+    __m256i curr_idxs_1 = max_idxs_1;
+    const __m256i step  = _mm256_set1_epi32(16);
+
+    size_t i = 16;
+    for (; i + 16 <= n; i += 16) {
+        curr_idxs_0 = _mm256_add_epi32(curr_idxs_0, step);
+        curr_idxs_1 = _mm256_add_epi32(curr_idxs_1, step);
+
+        __m256 curr_vals_0 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(data + i));
+        __m256 curr_vals_1 = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(data + i + 8));
+
+        __m256 mask_0 = _mm256_cmp_ps(curr_vals_0, max_vals_0, _CMP_GT_OQ);
+        __m256 mask_1 = _mm256_cmp_ps(curr_vals_1, max_vals_1, _CMP_GT_OQ);
+
+        max_idxs_0 = _mm256_blendv_epi8(max_idxs_0, curr_idxs_0, _mm256_castps_si256(mask_0));
+        max_idxs_1 = _mm256_blendv_epi8(max_idxs_1, curr_idxs_1, _mm256_castps_si256(mask_1));
+
+        max_vals_0 = _mm256_blendv_ps(max_vals_0, curr_vals_0, mask_0);
+        max_vals_1 = _mm256_blendv_ps(max_vals_1, curr_vals_1, mask_1);
     }
 
-    for (int i = n - 1; i >= 0; i--) {
-        ret_arr[i] = pq.top().second;
-        pq.pop();
-    }
+    std::array<int32_t, 16> out_idxs;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_idxs.data()),     max_idxs_0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_idxs.data() + 8), max_idxs_1);
+    return out_idxs;
 }
 
+compressed_t compress(const float* v) {
+    const __m256 zeroes = _mm256_set1_ps(0.0);
+    compressed_t output{};
+    for(size_t i = 0; i < 4096; i += 8) {
+        __m256 val = _mm256_loadu_ps(v + i);
+        __m256 cmp = _mm256_cmp_ps(val, zeroes, _CMP_GE_OQ);
+        uint64_t bits = static_cast<uint64_t>(_mm256_movemask_ps(cmp));
+        output[i/64] |= bits << (i % 64);
+    }
+    return output;
+}
+
+float compare_compressed(const compressed_t& a, const compressed_t& b) {
+    int w{0}, x{0}, y{0}, z{0};
+    for(int i = 0; i < 64; i += 4) {
+        w += popcount64(a[i] ^ b[i]);
+        x += popcount64(a[i+1] ^ b[i+1]);
+        y += popcount64(a[i+2] ^ b[i+2]);
+        z += popcount64(a[i+3] ^ b[i+3]);
+    }
+    return static_cast<float>(w + x + y + z);
+}
 } // namespace
 
 // [peps]
@@ -102,6 +145,7 @@ void EntryPointSelector::add_points(
     FAISS_THROW_IF_MSG(store_fixed, "only call add_points once");
     // fix the storage variables
     fix_store(d, index.max_level + 1, id0, n);
+    store_ppd = 16;
     // if we do not store anything
     if (store_ppd == 0) {
         return;
@@ -142,13 +186,49 @@ void EntryPointSelector::add_points(
         }
     }
 
-    // quantize them into bitvector
-    if (store_imp_d_count > 0) {
-        for (size_t i = 0; i < n; i++) {
-            fill_imp_ind_bits(
-                    (x + i * d), (bits.data() + i * store_imp_d_count));
+    for(size_t d = 0; d < store_d; d++) {
+        fip_range r = get_pair_bounds(0, d, 1.0, false);
+        size_t i = 0;
+        for(fip* p = r.first; p < r.second; p++) {
+            compressed_t bits = compress(x + store_d*static_cast<size_t>(p->second));
+            pos_compressed_storage[d*16 + (i++)] = bits;
+        }
+        r = get_pair_bounds(0, d, -1.0, false);
+        i = 0;
+        for(fip* p = r.first; p < r.second; p++) {
+            compressed_t bits = compress(x + store_d*static_cast<size_t>(p->second));
+            neg_compressed_storage[d*16 + (i++)] = bits;
         }
     }
+}
+
+
+int32_t EntryPointSelector::get_compressed(const float* v) const {
+    std::array<int32_t, 16> ldims = get_vec_max_abs_ind(v, store_d);
+    std::array<float, 16> ldimsv{};
+    compressed_t v_compressed = compress(v);
+    for(int i = 0; i < 16; i++) ldimsv[i] = v[ldims[i]];
+
+    float best_dis = 10000.0;
+    int best_d{}, best_i{};
+
+    for(int di = 0; di < 16; di++) {
+        int d = ldims[di];
+        float v = ldimsv[di];
+        for(int i = 0; i < 16; i++) {
+            const compressed_t& b = (v >= 0) ? pos_compressed_storage[d*16+i] : neg_compressed_storage[d*16+i];
+            float dis = compare_compressed(v_compressed, b);
+            if(dis < best_dis) {
+                best_dis = dis;
+                best_d = di;
+                best_i = i;
+            }
+        }
+    }
+
+    fip res = get_pair(0, ldims[best_d], ldimsv[best_d], best_i);
+    return res.second;
+
 }
 
 std::tuple<int32_t, int, float> EntryPointSelector::get(
@@ -172,6 +252,11 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
         return {param_precomputed_ep[qid], 0, qdis(param_precomputed_ep[qid])};
     }
 
+    if(param_method == 3) {
+        int32_t ep = get_compressed(q);
+        return {ep, 0, qdis(ep)};
+    }
+
     // best candidates
     int32_t best_id = -1;
     float best_dis = std::numeric_limits<float>::max();
@@ -186,9 +271,8 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
     };
 
     // storage
-    std::vector<int> peps_lds(param_lds);
+    std::array<int32_t, 16> peps_lds = get_vec_max_abs_ind(q, store_d);
     std::vector<uint64_t> q_bits(store_imp_d_count);
-    get_vec_max_abs_ind(q, store_d, peps_lds.data(), param_lds);
     if (param_method == 3) {
         fill_imp_ind_bits(q, q_bits.data());
     }
@@ -217,9 +301,6 @@ std::tuple<int32_t, int, float> EntryPointSelector::get(
                     case 2:
                         cur_dis = std::abs(q[i] - p->first);
                         break;
-                    case 3:
-                        cur_dis = dis_impdis(q_bits.data(), p->second);
-                        break;
                     default:
                         break;
                 }
@@ -247,14 +328,7 @@ EntryPointSelector::EntryPointSelector(int maxlvl, int ppd, int imp_d_count) {
     set_store_imp_d_count(imp_d_count);
 }
 
-inline float EntryPointSelector::dis_impdis(uint64_t* a, int32_t id_b) const {
-    int res = 0;
-    int start = static_cast<size_t>(id_b - id0) * store_imp_d_count;
-    for (int i = 0; i < param_imp_d_count; i++) {
-        res += popcount64(a[i] ^ bits[start + i]);
-    }
-    return static_cast<float>(res) / static_cast<float>(param_imp_d_count * 64);
-}
+
 
 inline void EntryPointSelector::fill_imp_ind_bits(
         const float* v,
@@ -376,7 +450,6 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     // set fixed variables
     store_d = d;
     store_nlvls = nlvls;
-    this->id0 = id0;
 
     // check if the important dimension params make sense
     if (store_imp_d_count * 64 > store_d ||
@@ -387,7 +460,8 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     std::sort(store_imp_d.begin(), store_imp_d.end());
 
     // init  pos and neg
-    bits = std::vector<uint64_t>(n * store_imp_d_count);
+    pos_compressed_storage.resize(store_d * 16);
+    neg_compressed_storage.resize(store_d * 16);
     fip init_pair = std::make_pair(std::numeric_limits<float>::max(), -1);
     pos = std::vector<fip>((store_maxlvl + 1) * store_d * store_ppd, init_pair);
     neg = std::vector<fip>((store_maxlvl + 1) * store_d * store_ppd, init_pair);
@@ -403,6 +477,8 @@ void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
     param_stop_early = false;
     param_imp_d_count = store_imp_d_count;
 }
+
+
 
 void EntryPointSelector::set_store_maxlvl(int to) {
     FAISS_THROW_IF_MSG(
