@@ -153,11 +153,23 @@ void EntryPointSelector::add_points(
 
 std::tuple<int32_t, int, float> EntryPointSelector::get(
         const float* q,
+        int32_t qid,
         DistanceComputer& qdis,
         const HNSW& index) const {
     // if method 0 we simply return normal entry point
     if (param_method == 0) {
         return {index.entry_point, index.max_level, qdis(index.entry_point)};
+    }
+
+    if (param_method == 4) {
+        return {param_single_ep, 0, qdis(param_single_ep)};
+    }
+
+    if (param_method == 5) {
+        FAISS_THROW_IF_MSG(
+                qid >= param_precomputed_ep.size(),
+                "not enough precomputed eps");
+        return {param_precomputed_ep[qid], 0, qdis(param_precomputed_ep[qid])};
     }
 
     // best candidates
@@ -296,11 +308,11 @@ auto EntryPointSelector::get_pair_bounds(
     return {start, start + addon};
 }
 
-auto EntryPointSelector::get_pair_bounds(
+EntryPointSelector::const_fip_range EntryPointSelector::get_pair_bounds(
         int lvl,
         int i,
         float vi,
-        bool truncate) const -> const_fip_range {
+        bool truncate) const {
     const fip* start = (vi >= 0.0) ? pos.data() : neg.data();
     start += lvl * (store_d * store_ppd) + i * store_ppd;
     int addon = truncate ? param_ppd : store_ppd;
@@ -321,7 +333,7 @@ void EntryPointSelector::set_params(
             (ppd < 0 || lds < 0 || method < 0 || imp_d_count < 0),
             "all params must be >= 0");
     FAISS_THROW_IF_MSG(!store_fixed, "can only set params after adding points");
-    FAISS_THROW_IF_MSG((method > 3), "method out of bounds");
+    FAISS_THROW_IF_MSG((method > 5), "method out of bounds");
     FAISS_THROW_IF_MSG(
             (method == 3 && store_imp_d_count <= 0),
             "cannot use imp_indices if we do not store any");
@@ -347,6 +359,14 @@ void EntryPointSelector::zero_param_lvl_bounds() {
     for (float& b : param_lvl_bounds) {
         b = 0.0;
     }
+}
+
+void EntryPointSelector::set_param_single_ep(int ep_id) {
+    param_single_ep = ep_id;
+}
+
+void EntryPointSelector::push_param_precomputed_ep(int ep_id) {
+    param_precomputed_ep.push_back(ep_id);
 }
 
 void EntryPointSelector::fix_store(int d, int nlvls, int id0, int n) {
@@ -2172,7 +2192,8 @@ HNSWStats search_impl(
     //  greedy search on upper levels
     // [peps]
     auto peps_start_time = std::chrono::steady_clock::now();
-    auto [nearest, entry_level, d_nearest] = hnsw.epsel.get(q, qdis, hnsw);
+    auto [nearest, entry_level, d_nearest] = hnsw.epsel.get(q, qid, qdis, hnsw);
+
     hnsw.astats.peps_time[qid] =
             std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - peps_start_time)
